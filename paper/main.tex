@@ -1,0 +1,360 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{url}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+
+\begin{document}
+
+\title{Waiting for the Sun: Temporal Shifting of\\ Spark Batch Jobs on the Greek Power Grid}
+
+\author{\IEEEauthorblockN{Dimitra Krionidou}
+\IEEEauthorblockA{\textit{MSc Data and Web Science} \\
+\textit{Aristotle University of Thessaloniki}\\
+Thessaloniki, Greece \\
+dkryonic@csd.auth.gr}
+\and
+\IEEEauthorblockN{Dimitris Nochos Grivas}
+\IEEEauthorblockA{\textit{MSc Data and Web Science} \\
+\textit{Aristotle University of Thessaloniki}\\
+Thessaloniki, Greece \\
+dnochos@csd.auth.gr}}
+
+\maketitle
+
+% =====================================================================
+\begin{abstract}
+Many Big Data jobs, such as nightly ETL pipelines, do not have to start at a fixed time. Wiesner et al.\ showed that delaying or advancing such jobs to hours when the grid is cleaner can reduce their carbon emissions, but they studied only four grids in 2020 and never measured a real job. This paper extends their analysis in three ways. First, we re-implement their nightly-job scenario in PySpark and reproduce their published results within 0.6 percentage points for California, Germany and Great Britain. Second, we apply the same method to the Greek grid for 2024, using hourly generation data from ENTSO-E and the life-cycle emission factors of the original study, and compare it with Germany and France. Third, we measure the energy of a real Spark ETL job with CodeCarbon to express the savings in grams of CO$_2$. With a flexibility window of $\pm$8\,h and a 5\% forecast error, shifting a nightly job reduces its emissions by 40.2\% in Greece, compared with 24.7\% in Germany and 5.4\% in France. Greece also benefits from small windows (7.2\% for $\pm$2\,h), because 01:00 is one of the most carbon-intensive hours of the Greek day. These results suggest that grids with a large share of solar power but fossil-based night-time generation are especially good candidates for carbon-aware batch scheduling.
+\end{abstract}
+
+\begin{IEEEkeywords}
+carbon-aware computing, temporal workload shifting, Apache Spark, carbon intensity, Greek power grid
+\end{IEEEkeywords}
+
+% =====================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Data centers consume a growing share of the world's electricity, and the carbon footprint of this electricity depends strongly on \emph{when} it is used. The carbon intensity of a power grid, measured in grams of CO$_2$ per kWh, changes from hour to hour: it falls when solar and wind plants produce a lot of power and rises when gas, coal or lignite plants cover the demand. A computation that consumes the same amount of energy can therefore have a very different footprint depending on the hour in which it runs.
+
+Big Data platforms run many jobs that are \emph{delay-tolerant}. A nightly Spark job that aggregates the meter readings of the previous day, rebuilds a search index or retrains a model usually has to finish before the next morning, but it does not matter whether it starts at 01:00 or at 05:00. This flexibility can be used to move the job to a cleaner hour without consuming less energy and without new hardware.
+
+\subsection{The Target Study}
+
+Wiesner et al.~\cite{wiesner2021letswait} quantified this idea in their paper \emph{Let's Wait Awhile}. We summarise the study below, following the six questions of the assignment.
+
+\textbf{Problem.} The authors ask how much carbon can be saved by shifting delay-tolerant cloud workloads in time. The question is hard to answer at scale because it needs carbon-intensity data for every hour of a year and for several regions, knowledge about the jobs (duration, deadline, whether they can be interrupted), and forecasts, since a scheduler never knows the future carbon intensity exactly. Earlier work had mostly looked at shifting load between data centers, or at cost and grid stability rather than carbon.
+
+\textbf{Key idea.} The carbon intensity of a grid follows regular patterns: it is often lower at night when demand is low, at noon when solar output is high, and on weekends. Jobs that can tolerate a delay can exploit these patterns. The total energy stays the same; only its timing changes. The authors deliberately exclude energy savings, on-site generation and geographical shifting.
+
+\textbf{Method.} The paper is empirical; it does not propose an algorithm with complexity bounds or competitive ratios. It has three parts: (i) a classification of workloads by duration, by whether they are scheduled or ad hoc, and by whether they can be interrupted; (ii) a formula that derives the average carbon intensity of a region from its generation mix, using the life-cycle emission factors of the IPCC; and (iii) a simulation of two scenarios in the LEAF simulator: nightly jobs that may start up to $\pm$8\,h around 01:00 (Scenario~I), and machine-learning training jobs with deadlines (Scenario~II). Forecast errors are modelled by adding random noise to the real values. Since all regions are in Europe and the USA and only one year is analysed, the generality of the conclusions is limited, as the authors themselves note.
+
+\textbf{Evaluation.} The data are the 2020 generation mixes of Germany, Great Britain and France from ENTSO-E and of California from CAISO, at 30-minute resolution. There is no real cluster and no Spark or Hadoop deployment: all experiments are simulations on a single node. The metric is the relative reduction of emissions compared with running each job at its original time.
+
+\textbf{Main result.} For nightly jobs with a $\pm$8\,h window and forecast errors, emissions fall by 33.7\% in California, 11.2\% in Germany, 7.4\% in Great Britain and 4.1\% in France. For ML jobs the savings range from 2.5\% to 18.9\%, depending on the deadline and on whether jobs can be interrupted. Weekends are about 20--26\% cleaner than weekdays.
+
+\textbf{Limitations.} The study covers only four regions and one year (2020). Forecast errors are synthetic noise rather than real forecasts. It ignores capacity limits, so all shifted jobs can always run at the best hour. It uses \emph{average} rather than \emph{marginal} carbon intensity. Finally, it never measures the energy of a real job: Scenario~I assumes a 30-minute job and Scenario~II takes its power draw from published statistics. The authors list real schedulers and the combination of temporal and spatial shifting as future work.
+
+\subsection{Research Question and Contributions}
+
+Greece is an interesting case that the original study does not cover. Its solar capacity has grown quickly, so the middle of the day is often very clean, while at night the demand is still covered largely by natural gas and lignite. Recent work by Sukprasert et al.~\cite{sukprasert2024limitations} argues that the benefit of carbon-aware shifting shrinks as grids become greener. We therefore ask:
+
+\begin{quote}
+\emph{How much can temporal shifting reduce the emissions of nightly Spark batch jobs on the Greek grid, compared with the grids studied by Wiesner et al.?}
+\end{quote}
+
+Our hypothesis is that the large day--night difference of the Greek grid makes shifting \emph{more} effective than in Germany or France, similar to California in the original study. We test it with the following contributions:
+
+\begin{itemize}
+\item A PySpark implementation of Scenario~I that reproduces the published results of~\cite{wiesner2021letswait} within 0.6 percentage points for three of the four regions.
+\item The first application of this analysis to the Greek grid, with recent (2024) data and a comparison with Germany and France computed with the same method.
+\item A measurement of the energy of a real Spark ETL job, which turns relative savings into absolute emissions.
+\item Open code and data, so that every number in this paper can be reproduced.
+\end{itemize}
+
+% =====================================================================
+\section{Related Work}
+\label{sec:related}
+
+Table~\ref{tab:related} compares the most relevant studies. We group them into the works that the target paper builds on, newer works that cite it, and alternative approaches to the same problem.
+
+\textbf{Foundations.} Radovanovic et al.~\cite{radovanovic2023carbon} describe Google's carbon-intelligent computing platform, which shifts flexible batch load in time across its whole fleet. Each day it computes \emph{Virtual Capacity Curves}, hourly limits on the resources available to flexible jobs, from day-ahead forecasts of carbon intensity and load. In a controlled experiment the shaped clusters drew about 1--2\% less power during the most carbon-intensive hours. This shows that temporal shifting works in production, but the data and the system are not public. Tranberg et al.~\cite{tranberg2019realtime} propose the method for computing the hourly carbon intensity of European grids from the generation of each fuel type and the cross-border flows; it is the basis of the Electricity Maps service. Wiesner et al.\ combine these two ideas: they compute carbon intensity from public grid data and simulate how much temporal shifting can save.
+
+\textbf{Newer studies.} Sukprasert et al.~\cite{sukprasert2024limitations} analyse carbon-intensity traces of 123 regions for 2020--2022. They find that the practical gains of temporal and spatial shifting are much smaller than the ideal ones, that simple policies capture most of the achievable benefit, and that the benefit decreases as grids become greener. Lechowicz et al.~\cite{lechowicz2023pause} model carbon-aware load shifting as an online \emph{pause and resume} problem and propose a double-threshold algorithm with an optimal competitive ratio, evaluated on traces from three regions. Both works treat jobs as abstract units of energy and do not measure real Big Data workloads.
+
+\textbf{Alternative approaches.} Instead of quantifying the potential of shifting, other works build schedulers. GreenHadoop~\cite{goiri2012greenhadoop} delays MapReduce jobs within their deadlines to match predicted on-site solar production, increasing the use of green energy and lowering the electricity cost of a Hadoop cluster. More recently, PCAPS~\cite{lechowicz2025pcaps} schedules the tasks of data-processing DAGs according to both carbon intensity and task precedence; a Spark prototype on a 100-node Kubernetes cluster reduces the carbon footprint by up to 32.9\%.
+
+\begin{table*}[t]
+\centering
+\caption{Comparison of related work.}
+\label{tab:related}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{L{2.4cm} L{2.7cm} L{3.0cm} L{2.6cm} L{1.8cm} L{3.0cm}}
+\toprule
+\textbf{Work} & \textbf{Problem} & \textbf{Method} & \textbf{Data} & \textbf{Platform} & \textbf{Main result} \\
+\midrule
+Radovanovic et al.~\cite{radovanovic2023carbon} & Shift flexible datacenter load to low-carbon hours & Day-ahead forecasts and risk-aware optimisation (Virtual Capacity Curves) & Google fleet telemetry, carbon forecasts & Google production clusters & $\approx$1--2\% lower cluster power in highest-carbon hours \\ \addlinespace
+Tranberg et al.~\cite{tranberg2019realtime} & Hourly carbon intensity of European grids & Consumption-based accounting with flow tracing & ENTSO-E generation and cross-border flows, 2017 & Analytical model & Large gap between production- and consumption-based intensity \\ \addlinespace
+Wiesner et al.~\cite{wiesner2021letswait} \textit{(target)} & Potential of temporal workload shifting & Grid-data analysis and simulation of nightly and ML jobs & ENTSO-E, CAISO, 2020; DE, GB, FR, CA & Simulation (LEAF), single node & Nightly jobs, $\pm$8\,h: 4.1\% (FR) to 33.7\% (CA) \\ \addlinespace
+Sukprasert et al.~\cite{sukprasert2024limitations} & Upper bounds of temporal and spatial shifting & Trace-driven analysis of ideal and practical policies & Electricity Maps, 123 regions, 2020--2022 & Simulation & Practical gains small; simple policies near-optimal; less benefit on greener grids \\ \addlinespace
+Lechowicz et al.~\cite{lechowicz2023pause} & Online pausing and resuming of jobs & Double-threshold algorithm, optimal competitive ratio & Electricity Maps, 3 regions, hourly & Simulation & Better empirical ratio than carbon-agnostic and k-min search \\ \addlinespace
+Goiri et al.~\cite{goiri2012greenhadoop} & Use on-site green energy for data processing & Job deferral within deadlines using solar predictions & Solar predictions, MapReduce workloads & Hadoop cluster & More green energy used, lower electricity cost \\ \addlinespace
+Lechowicz et al.~\cite{lechowicz2025pcaps} & Carbon-aware scheduling of DAG jobs & Carbon- and precedence-aware scheduler (PCAPS) & Carbon traces, data-processing DAGs & Spark on 100-node Kubernetes & Up to 32.9\% lower carbon \\ \addlinespace
+\midrule
+\textbf{This work} & Temporal shifting of Spark jobs on the Greek grid & Reproduction of Scenario~I in PySpark and measured job energy & Energy-Charts (ENTSO-E), 2024; GR, DE, FR & PySpark 4.3, local (14 cores) & GR, $\pm$8\,h: 40.2\% (DE 24.7\%, FR 5.4\%) \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\textbf{Research gap.} Three gaps remain open. First, none of these studies analyses the Greek grid, whose combination of fast-growing solar capacity and fossil-based night-time generation differs from the grids studied so far. Second, most analyses use data from 2020--2022, while European grids have changed considerably since then; it is unclear whether earlier conclusions still hold. Third, the shifting studies model jobs abstractly and none measures the energy of an actual Big Data job. Sukprasert et al.\ also suggest that greener grids offer less room for shifting; whether this holds for a grid with a very large day--night difference has not been tested. Our work addresses these three points for nightly Spark jobs.
+
+% =====================================================================
+\section{Proposed Approach}
+\label{sec:approach}
+
+Our approach has four steps, shown in Fig.~\ref{fig:pipeline}: computing the carbon intensity of each grid, modelling the nightly-job scenario, running the simulation in Spark, and measuring the energy of a real Spark job.
+
+\begin{figure}[t]
+\centering
+\footnotesize
+\setlength{\fboxsep}{3pt}
+\begin{tabular}{c}
+\fbox{\parbox{0.9\columnwidth}{\centering Hourly generation per fuel type (Energy-Charts / ENTSO-E)}}\\[1pt]
+$\downarrow$ \textit{IPCC life-cycle factors (Table~\ref{tab:factors})}\\[1pt]
+\fbox{\parbox{0.9\columnwidth}{\centering Carbon intensity per 30-min slot, local time}}\\[1pt]
+$\downarrow$ \textit{PySpark: forecasts, range join, window function}\\[1pt]
+\fbox{\parbox{0.9\columnwidth}{\centering Chosen start time per job and window $\rightarrow$ reduction (\%)}}\\[1pt]
+$\downarrow$ \textit{$\times$ measured energy of a Spark job (CodeCarbon)}\\[1pt]
+\fbox{\parbox{0.9\columnwidth}{\centering Absolute emissions (kg CO$_2$ per year)}}
+\end{tabular}
+\caption{Overview of the approach.}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Carbon Intensity of Each Grid}
+
+We download the hourly net generation of Greece, Germany and France for 2024 from the public Energy-Charts API~\cite{energycharts} of Fraunhofer ISE, which republishes ENTSO-E data. Following the original study and its published code~\cite{lwa_repo}, the carbon intensity of zone $z$ at time $t$ is the generation-weighted average of the emission factors of all fuels:
+\begin{equation}
+CI_z(t) = \frac{\sum_{f} P_{z,f}(t)\, e_f}{\sum_{f} P_{z,f}(t)},
+\label{eq:ci}
+\end{equation}
+where $P_{z,f}(t)$ is the generation of fuel $f$ and $e_f$ its life-cycle emission factor (Table~\ref{tab:factors}). We exclude pumped-storage generation, cross-border trading and load, and we aggregate the 15-minute German data to hourly values. Two hours of Greek data were missing and were filled by linear interpolation. Each hour is then converted from UTC to local time and split into two 30-minute slots, so that ``01:00'' always means 01:00 local time.
+
+\begin{table}[t]
+\centering
+\caption{Life-cycle emission factors used in Eq.~(\ref{eq:ci}), taken from the code of~\cite{wiesner2021letswait} (IPCC median values).}
+\label{tab:factors}
+\footnotesize
+\begin{tabular}{lr|lr}
+\toprule
+\textbf{Fuel} & \textbf{gCO$_2$/kWh} & \textbf{Fuel} & \textbf{gCO$_2$/kWh} \\
+\midrule
+Lignite / hard coal & 1001 & Solar PV & 46 \\
+Oil & 840 & Geothermal & 45 \\
+Other / waste & 770 & Biomass & 18 \\
+Natural gas & 469 & Nuclear & 16 \\
+Other renewables & 22 & Wind & 12 \\
+ & & Hydro & 4 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Scenario~I: Nightly Jobs}
+
+We adopt Scenario~I of~\cite{wiesner2021letswait}. Every day $d$ of the year, one non-interruptible job of 30 minutes is scheduled at the base time $b_d=$\,01:00. A carbon-aware scheduler may start it at any 30-minute slot in the window
+\begin{equation}
+S_W(d) = \{\, s : b_d - W \le s \le b_d + W \,\},
+\end{equation}
+with $W \in \{0, 0.5, \dots, 8\}$\,h. The scheduler does not know the future carbon intensity, so it chooses the slot with the lowest \emph{forecast}
+\begin{equation}
+s^*_d = \arg\min_{s \in S_W(d)} \widehat{CI}_z(s), \qquad \widehat{CI}_z(s) = CI_z(s) + \varepsilon,
+\end{equation}
+where $\varepsilon \sim \mathcal{N}(0, \sigma^2)$ and $\sigma$ is 5\% of the yearly mean carbon intensity of the zone, as in the original study. The job is then charged with the \emph{real} intensity of the chosen slot. The relative reduction for window $W$ is
+\begin{equation}
+R(W) = 1 - \frac{\sum_d CI_z(s^*_d)}{\sum_d CI_z(b_d)}.
+\label{eq:reduction}
+\end{equation}
+We repeat each experiment with ten independent noise realisations and report the mean; we also report the case of a perfect forecast ($\varepsilon=0$).
+
+\subsection{Implementation in PySpark}
+
+The simulation is a natural fit for the DataFrame API of Apache Spark~\cite{zaharia2016spark}, because it is a large join followed by a per-group selection. The implementation (\texttt{scenario1\_spark.py}) works in four stages:
+\begin{enumerate}
+\item \textbf{Forecasts.} The table of carbon intensity per slot is cross-joined with the eleven repetitions (one perfect, ten noisy), and the noisy forecast is computed with Spark's \texttt{randn} function.
+\item \textbf{Jobs.} A second table contains one row per zone, day and window size.
+\item \textbf{Candidate slots.} A range join keeps, for every job, all slots inside its window, i.e.\ $b_d - W \le s \le b_d + W$.
+\item \textbf{Selection.} A window function partitioned by job and repetition and ordered by the forecast keeps the first row (\texttt{row\_number()=1}).
+\end{enumerate}
+For three zones, 366 days, 17 window sizes and 11 repetitions, the range join produces about 3.5 million candidate placements. The aggregation of Eq.~(\ref{eq:reduction}) is then a simple \texttt{groupBy}. The same code runs unchanged on a cluster when more regions or years are added.
+
+\subsection{Energy of a Real Spark Job}
+
+Scenario~I assumes a 30-minute job but does not say how much energy it uses. To obtain absolute numbers we run a representative nightly ETL job in PySpark (\texttt{spark\_energy\_job.py}). It generates 20 million hourly smart-meter readings, joins them with a customer table and computes, per region and hour, the total, mean and 95th-percentile consumption. We measure its duration and energy with CodeCarbon~\cite{codecarbon}, after one warm-up run, over five repetitions. From the mean power $\bar{P}$ we derive the energy of a 30-minute job, $E_{\text{job}} = \bar{P} \cdot 0.5$\,h, and the yearly emissions $\sum_d E_{\text{job}}\, CI_z(s^*_d)$.
+
+% =====================================================================
+\section{Experimental Evaluation}
+\label{sec:eval}
+
+\subsection{Setup}
+
+All experiments run on a desktop computer with an Intel Core Ultra~5~235 processor (14 cores) under Windows, with Python~3.12, Java~17 (Temurin) and PySpark~4.3.0 in local mode with 4\,GB of driver memory. Energy is measured with CodeCarbon~3.3.3. The 2020 data for the reproduction are the carbon-intensity files published with the original paper~\cite{lwa_repo}; the 2024 data come from Energy-Charts as described in Section~\ref{sec:approach}. On a 2-core cloud machine the whole 2024 simulation, including Spark start-up, takes about 45\,s.
+
+\subsection{Reproduction of the Original Results}
+
+Before studying Greece, we check that our implementation is correct by running it on the 2020 data of the original paper. Fig.~\ref{fig:repro} shows the reduction for each window size, and Table~\ref{tab:repro} compares the $\pm$8\,h results with those reported by Wiesner et al.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/repro2020.pdf}
+\caption{Reproduction of Scenario~I with the 2020 data of~\cite{wiesner2021letswait} (5\% forecast error). Crosses mark the values reported in the original paper for $\pm$8\,h.}
+\label{fig:repro}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Emission reduction for $\pm$8\,h, 2020 data, 5\% forecast error.}
+\label{tab:repro}
+\footnotesize
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Region} & \textbf{Reported~\cite{wiesner2021letswait}} & \textbf{Ours} & \textbf{Difference} \\
+\midrule
+California & 33.7\% & 34.3\% & +0.6 \\
+Germany & 11.2\% & 11.4\% & +0.2 \\
+Great Britain & 7.4\% & 7.5\% & +0.1 \\
+France & 4.1\% & 5.4\% & +1.3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The differences are at most 0.6 percentage points for California, Germany and Great Britain. Our curves also show the characteristic shape of the original Fig.~8: California gains almost nothing up to $\pm$4\,h (0.9\%) and then rises steeply, because only windows of $\pm$5\,h or more reach the morning hours with solar production. The larger difference for France (1.3 points) is expected: the French signal is very flat, so a 5\% noise of the yearly mean is large compared with the differences between slots, and the result depends strongly on the random realisation and on how ties are broken. With a perfect forecast our French result is 7.6\%. We conclude that the implementation reproduces the original method.
+
+\subsection{Daily Carbon-Intensity Profiles in 2024}
+
+The yearly mean carbon intensity in 2024 is 291\,gCO$_2$/kWh for Greece, 346 for Germany and 36 for France. Fig.~\ref{fig:daily} shows the average profile over the day in winter and summer.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/daily2024.pdf}
+\caption{Average carbon intensity per 30-minute slot in 2024. The dashed line marks the base time 01:00.}
+\label{fig:daily}
+\end{figure}
+
+The Greek profile has a deep valley around noon. In summer the average intensity drops from 402\,gCO$_2$/kWh at 01:00 to 158 at 12:00, a decrease of 61\%; in winter it drops from 346 to 215 (38\%). Most importantly, \emph{01:00 is close to the daily maximum in Greece}: after sunset the demand is covered by gas and lignite plants, and in summer 01:00 is the most carbon-intensive slot of the average day. Over the whole year, jobs at 01:00 face an average of 369\,gCO$_2$/kWh, 27\% above the yearly mean. Germany shows a similar valley in summer (420 at 01:00, 182 at 13:00) but an almost flat profile in winter, when solar output is low. France is low and flat throughout the day (25--49\,gCO$_2$/kWh) because of its nuclear fleet.
+
+\subsection{Emission Reduction in 2024}
+
+Fig.~\ref{fig:savings} and Table~\ref{tab:savings} show the reduction for each window size.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/savings2024.pdf}
+\caption{Emission reduction of nightly jobs in 2024 (solid: 5\% forecast error; dotted: perfect forecast).}
+\label{fig:savings}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Emission reduction in 2024 (5\% forecast error; perfect forecast in parentheses).}
+\label{tab:savings}
+\footnotesize
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Window} & \textbf{Greece} & \textbf{Germany} & \textbf{France} \\
+\midrule
+$\pm$1\,h & 4.1 (5.0)\% & 1.2 (2.3)\% & 2.5 (3.4)\% \\
+$\pm$2\,h & 7.2 (8.3)\% & 2.7 (4.0)\% & 3.5 (4.6)\% \\
+$\pm$4\,h & 12.7 (13.8)\% & 4.9 (6.3)\% & 4.6 (5.9)\% \\
+$\pm$6\,h & 18.4 (19.7)\% & 10.7 (12.2)\% & 4.8 (6.2)\% \\
+$\pm$8\,h & \textbf{40.2 (41.1)\%} & 24.7 (26.2)\% & 5.4 (6.9)\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Greece achieves the largest reduction for every window size. With $\pm$8\,h, shifting saves 40.2\% of the emissions, more than California in the original study (33.7\%) and much more than Germany (24.7\%) and France (5.4\%). This confirms our hypothesis.
+
+Unlike California in 2020, Greece also benefits from \emph{small} windows: $\pm$2\,h already saves 7.2\% and $\pm$4\,h saves 12.7\%. The reason is the shape of Fig.~\ref{fig:daily}: since 01:00 is near the daily peak, moving the job a little in either direction already reaches cleaner slots. The curve then becomes steeper beyond $\pm$6\,h, when the window starts to include the morning solar ramp. The forecast error costs only about 1 to 1.5 points, so the result is robust to moderately inaccurate forecasts.
+
+Germany also gains much more in 2024 (24.7\%) than in 2020 (11.4\%), consistent with the strong growth of its solar capacity. Part of this difference may also come from the different data processing (Section~\ref{sec:discussion}). France gains about 5\% in both years.
+
+\subsection{Where Do the Jobs Go?}
+
+Fig.~\ref{fig:slots} shows the start times chosen by the scheduler with $\pm$8\,h. In Greece 214 of the 366 jobs (58\%) start at 09:00, the latest slot of the window, and about 85 start at 17:00--17:30 of the previous day, the earliest slots. In other words, the scheduler pushes the jobs as close to midday as the window allows. Germany shows the same pattern, but with fewer jobs at 09:00 (112), because of its flat winter profile. In France the chosen slots are spread over the night (01:00--04:00), where small random differences decide.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/slots2024.pdf}
+\caption{Start times chosen with a $\pm$8\,h window (2024, 5\% forecast error, mean over ten repetitions).}
+\label{fig:slots}
+\end{figure}
+
+\subsection{Measured Energy and Absolute Emissions}
+
+The Spark ETL job processed 20 million rows in 3.39\,s on average and consumed 0.066\,Wh per run (standard deviation 0.012\,Wh over five runs), which corresponds to a mean power of 70.3\,W. The first run was slower (4.8\,s versus 2.8--3.3\,s) because of JVM warm-up. A 30-minute job at this power consumes 35.2\,Wh. Table~\ref{tab:absolute} converts the reductions into yearly emissions for one such job per night.
+
+\begin{table}[t]
+\centering
+\caption{Yearly emissions of one 30-minute Spark job per night (35.2\,Wh per run), 2024, 5\% forecast error.}
+\label{tab:absolute}
+\footnotesize
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Window} & \textbf{Greece} & \textbf{Germany} & \textbf{France} \\
+\midrule
+None (01:00) & 4.74\,kg & 4.91\,kg & 0.42\,kg \\
+$\pm$4\,h & 4.14\,kg & 4.67\,kg & 0.40\,kg \\
+$\pm$8\,h & 2.84\,kg & 3.69\,kg & 0.40\,kg \\
+\midrule
+Saving ($\pm$8\,h) & 1.91\,kg & 1.21\,kg & 0.02\,kg \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+For a single job the savings are small, about 1.9\,kg of CO$_2$ per year in Greece. However, the reduction is proportional to the energy of the shifted work: a data center that runs a thousand such jobs every night would save about 1.9 tonnes per year in Greece, without new hardware. The table also shows that, in absolute terms, shifting a job in Greece saves more carbon than running it unshifted in France emits.
+
+% =====================================================================
+\section{Discussion and Limitations}
+\label{sec:discussion}
+
+\textbf{Why Greece benefits so much.} The savings of temporal shifting depend on the \emph{difference} between the base time and the cleanest reachable time, not on how green the grid is on average. Greece combines a lot of solar power at noon with gas and lignite at night, and the usual time of nightly jobs falls exactly in the dirty part of the day. This nuances the conclusion of Sukprasert et al.~\cite{sukprasert2024limitations} that greener grids offer less room for shifting: a grid that becomes greener mainly through solar power can offer \emph{more} room, at least until storage flattens the daily profile.
+
+\textbf{Practical implications.} For operators in Greece, a simple rule, ``run nightly batch jobs in the late morning instead of at night'', would capture most of the benefit, since the scheduler mostly picks the edge of the window. Even operators who can only allow $\pm$2\,h of flexibility save about 7\%.
+
+\textbf{Limitations.} Our study has several limitations.
+\begin{itemize}
+\item \emph{No imports.} We compute carbon intensity from domestic generation only. The original study included imports for some regions, so our 2024 numbers are not fully comparable with the 2020 ones; part of the increase for Germany may come from this difference.
+\item \emph{Average intensity.} Like the original paper, we use average and not marginal carbon intensity. The marginal plant at night in Greece is usually gas, so the true benefit may differ.
+\item \emph{Synthetic forecast errors.} We model forecast errors as Gaussian noise. Real forecasts have correlated errors, especially on cloudy days.
+\item \emph{No capacity limits.} We assume that the cluster can always run the job at the chosen slot. If many jobs are moved to the same hours, they would compete for resources, and midday is also the time of the highest interactive load.
+\item \emph{Estimated energy.} On Windows, CodeCarbon estimates CPU energy from the processor model and its load rather than reading hardware counters, so the absolute energy values are approximate. The relative reductions do not depend on them.
+\item \emph{Single node and single year.} The energy measurement uses one machine and one job type, and the analysis covers one year. Jobs at 09:00 already sit at the edge of the window, so larger windows or other years may give different results.
+\end{itemize}
+
+% =====================================================================
+\section{Conclusions}
+\label{sec:conclusion}
+
+We extended the analysis of Wiesner et al.\ on temporal workload shifting to the Greek grid and to real Spark jobs. A PySpark re-implementation of their nightly-job scenario reproduced their results within 0.6 percentage points for three of four regions. Applied to 2024 data, it shows that shifting a nightly job by up to $\pm$8\,h reduces its emissions by 40.2\% in Greece, compared with 24.7\% in Germany and 5.4\% in France, and that Greece benefits even from small windows because 01:00 is one of its dirtiest hours. Measuring a real Spark ETL job (70\,W) turns these percentages into concrete savings of about 1.9\,kg CO$_2$ per job and year.
+
+Future work could include imports and marginal emissions, use real carbon-intensity forecasts, add capacity limits, and integrate the policy into Spark itself, for example through a carbon-aware Airflow or Kubernetes scheduler, to test it on a real cluster with many concurrent jobs.
+
+% =====================================================================
+\section*{Code Availability}
+The code, data and instructions to reproduce all results are available at \url{https://github.com/dimi-kri/carbon-shifting-greece}.
+
+\section*{Use of AI Tools}
+In line with the course rules, the authors declare that Claude (Anthropic) was used to assist with the development of the code, the processing of the data and the wording of this manuscript. All results were produced by the code in the repository above and were checked by the authors.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
