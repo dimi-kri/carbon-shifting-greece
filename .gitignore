@@ -1,0 +1,3 @@
+results/*/ci_30min.csv
+__pycache__/
+spark-warehouse/

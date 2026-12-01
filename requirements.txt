@@ -1,0 +1,5 @@
+pyspark>=3.5
+pandas
+matplotlib
+codecarbon
+pyarrow
